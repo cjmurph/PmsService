@@ -1,6 +1,7 @@
 ﻿using System;
 using System.ServiceModel;
 using System.ServiceProcess;
+using Microsoft.Win32;
 using PlexServiceCommon;
 using PlexServiceWCF;
 using Serilog;
@@ -97,17 +98,23 @@ namespace PlexService
             try
             {
                 // only allowed while handling a stop command, not on shutdown or when debugging
-                RequestAdditionalTime(30000);
+                RequestAdditionalTime(40000);
             }
             catch (InvalidOperationException)
             {
                 // not needed in that case
             }
 
+            StopPlexAndHost(TimeSpan.FromSeconds(25));
+            base.OnStop();
+        }
+
+        private void StopPlexAndHost(TimeSpan plexTimeout)
+        {
             try
             {
                 Log.Information("Stopping plex.");
-                _trayInteraction?.Shutdown(TimeSpan.FromSeconds(20));
+                _trayInteraction?.Shutdown(plexTimeout);
             }
             catch (Exception ex)
             {
@@ -129,13 +136,31 @@ namespace PlexService
             }
             Log.Information("Plex Service Stopped.");
             Log.CloseAndFlush();
-            base.OnStop();
         }
 
         protected override void OnShutdown()
         {
-            OnStop();
+            StopPlexAndHost(GetShutdownTimeout());
             base.OnShutdown();
+        }
+
+        /// <summary>
+        /// Windows ends services that take longer than WaitToKillServiceTimeout to shut down, leave some of it for our own cleanup
+        /// </summary>
+        private static TimeSpan GetShutdownTimeout()
+        {
+            var allowed = 5000;
+            try
+            {
+                using var key = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control");
+                if (int.TryParse(key?.GetValue("WaitToKillServiceTimeout")?.ToString(), out var value)) allowed = value;
+            }
+            catch (Exception ex)
+            {
+                Log.Debug("Unable to read the shutdown timeout: " + ex.Message);
+            }
+
+            return TimeSpan.FromMilliseconds(Math.Min(20000, Math.Max(2000, allowed - 2000)));
         }
 
         protected override void OnCustomCommand(int command)

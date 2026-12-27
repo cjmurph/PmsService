@@ -73,6 +73,17 @@ namespace PlexServiceWCF
 
         private bool _restartRequested;
 
+        /// <summary>
+        /// How long plex gets to shut down cleanly (close its database) before it is killed
+        /// </summary>
+        private static readonly TimeSpan CloseTimeout = TimeSpan.FromSeconds(30);
+
+        /// <summary>
+        /// The process that was asked to close and the task that waits for it
+        /// </summary>
+        private Process? _closingPlex;
+        private Task? _closing;
+
         #endregion
 
         #region Properties
@@ -162,6 +173,13 @@ namespace PlexServiceWCF
         {
             lock (_sync)
             {
+                if (_plex != null && State == PlexState.Stopping)
+                {
+                    Log.Information("Plex is still shutting down, it will be started again afterwards.");
+                    _restartRequested = true;
+                    return;
+                }
+
                 //clear any restart request flag
                 _restartRequested = false;
                 //make sure this doesn't get stuck for any reason.
@@ -276,12 +294,15 @@ namespace PlexServiceWCF
         #region Stop
 
         /// <summary>
-        /// Stop the monitor and kill the processes
+        /// Stop the monitor and plex. Returns right away, plex is stopped once its process has exited.
         /// </summary>
         internal void Stop()
         {
             lock (_sync)
             {
+                // plex may still be shutting down for a restart
+                _restartRequested = false;
+
                 if (_plex == null)
                 {
                     // nothing to wait for, make sure everything that belongs to plex is gone
@@ -298,35 +319,40 @@ namespace PlexServiceWCF
         }
 
         /// <summary>
-        /// Stop plex and wait until the process is really gone. Used when the service stops.
+        /// Stop plex and wait until the process is really gone, it is killed after the timeout. Used when the service stops.
         /// </summary>
         internal void StopAndWait(TimeSpan timeout)
         {
             Process? plex;
             lock (_sync)
             {
-                _restartRequested = false;
-                plex = _plex;
+                // our own handle, the exited handler disposes the original
+                plex = _plex == null ? null : ProcessCloser.Reopen(_plex);
             }
 
             Stop();
 
             try
             {
-                if (plex != null && !plex.WaitForExit((int)timeout.TotalMilliseconds))
-                {
-                    Log.Warning("Timed out waiting for Plex to exit.");
-                }
+                if (plex != null) ProcessCloser.WaitOrKill(plex, timeout);
             }
             catch (Exception ex)
             {
-                // the process object may already be disposed by the exited handler
-                Log.Debug("Waiting for plex: " + ex.Message);
+                Log.Warning("Exception waiting for Plex: " + ex.Message);
+            }
+            finally
+            {
+                plex?.Dispose();
             }
 
-            KillSupportingProcesses();
-            StopAuxApps();
-            State = PlexState.Stopped;
+            lock (_sync)
+            {
+                // if the exited handler didn't run yet it must not take this for a crash and restart plex
+                _plex = null;
+                KillSupportingProcesses();
+                StopAuxApps();
+                State = PlexState.Stopped;
+            }
         }
 
         #endregion
@@ -427,6 +453,8 @@ namespace PlexServiceWCF
                 //kill the supporting processes.
                 KillSupportingProcesses();
 
+                if (State == PlexState.Stopping) OnPlexStop(EventArgs.Empty);
+
                 //restart as required
                 _settings = SettingsHandler.Load();
                 requested = _restartRequested;
@@ -478,11 +506,11 @@ namespace PlexServiceWCF
             //see if its running already (e.g. started by the user)
             foreach (var running in Process.GetProcessesByName(PlexName))
             {
-                Log.Information("Killing existing Plex process.");
+                Log.Information("Stopping existing Plex process.");
                 try
                 {
-                    running.Kill();
-                    running.WaitForExit(10000);
+                    // a plex in the session of a user can't be reached from the service
+                    ProcessCloser.CloseOrKill(running, CloseTimeout);
                 }
                 catch (Exception ex)
                 {
@@ -512,7 +540,8 @@ namespace PlexServiceWCF
                 else
                 {
                     Log.Information($"Plex Media Server version is {PlexVersion?.ToString() ?? "unknown"}. Using startup arguments.");
-                    plexStartInfo.Arguments = "-noninteractive -noautorestart";
+                    // not with -noninteractive, plex has no window then and can't be asked to shut down
+                    plexStartInfo.Arguments = "-noautorestart";
                 }
 
                 var plex = new Process { StartInfo = plexStartInfo, EnableRaisingEvents = true };
@@ -555,25 +584,35 @@ namespace PlexServiceWCF
         #region End methods
 
         /// <summary>
-        /// Kill the plex process
+        /// Ask plex to shut down and kill it if it doesn't. Doesn't wait, the exited handler does the rest.
         /// </summary>
         private void EndPlex()
         {
-            if (_plex != null)
+            if (_plex == null) return;
+            if (ReferenceEquals(_plex, _closingPlex) && _closing is { IsCompleted: false }) return;
+
+            var plex = ProcessCloser.Reopen(_plex);
+            // already gone, the exited handler is about to run
+            if (plex == null) return;
+
+            _closingPlex = _plex;
+            // not under the lock, the exited handler and a service shutdown need it in the meantime
+            _closing = Task.Run(() =>
             {
-                Log.Information("Killing Plex.");
                 try
                 {
-                    _plex.Kill();
-                } catch (Exception e) {
-                    Log.Warning("Exception killing Plex: " + e.Message);
+                    Log.Information("Asking Plex to shut down.");
+                    if (ProcessCloser.CloseOrKill(plex, CloseTimeout)) Log.Information("Plex shut down cleanly.");
                 }
-            }
-
-            //kill each auxiliary process unless we come back right away
-            if (!_restartRequested) StopAuxApps();
-
-            OnPlexStop(EventArgs.Empty);
+                catch (Exception ex)
+                {
+                    Log.Warning("Exception stopping Plex: " + ex.Message);
+                }
+                finally
+                {
+                    plex.Dispose();
+                }
+            });
         }
 
         private void StopAuxApps()

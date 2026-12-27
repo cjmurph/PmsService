@@ -50,6 +50,8 @@ sc control PlexService 129   (stop Plex)
 sc control PlexService 130   (restart Plex)
 ```
 
+When Plex is stopped or restarted it is asked to shut down first, so it can close its database. It is only killed if it hasn't exited after 30 seconds. When Windows shuts down there is less time, by default about 3 seconds.
+
 `PlexServiceTray.exe --settings` opens the settings window directly.
 
 # Installation
